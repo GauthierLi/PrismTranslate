@@ -71,6 +71,95 @@ def show_on_all_workspaces(widget):
         xlib.XCloseDisplay(display)
 
 
+def _xlib():
+    from PySide6.QtWidgets import QApplication
+
+    if QApplication.platformName() != "xcb" or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return None
+    library = ctypes.util.find_library("X11")
+    if not library:
+        return None
+    xlib = ctypes.CDLL(library)
+    xlib.XOpenDisplay.argtypes, xlib.XOpenDisplay.restype = [ctypes.c_char_p], ctypes.c_void_p
+    xlib.XDefaultRootWindow.argtypes, xlib.XDefaultRootWindow.restype = [ctypes.c_void_p], ctypes.c_ulong
+    xlib.XInternAtom.argtypes, xlib.XInternAtom.restype = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int], ctypes.c_ulong
+    xlib.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+    xlib.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    xlib.XWindowEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long, ctypes.c_void_p]
+    xlib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    return xlib
+
+
+class _PropertyEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong), ("atom", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("state", ctypes.c_int)]
+
+
+class _ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
+
+
+def _server_time(xlib, display, window):
+    # A zero-length append on our own window returns the server time in its
+    # PropertyNotify (ICCCM 2.1). Event selection is per connection.
+    property_change = 1 << 22  # PropertyChangeMask
+    xlib.XSelectInput(display, window, property_change)
+    xlib.XChangeProperty(display, window, xlib.XInternAtom(display, b"_PRISM_TIMESTAMP", 0),
+                         31, 8, 2, None, 0)  # XA_STRING, PropModeAppend
+    storage = (ctypes.c_long * 24)()
+    xlib.XWindowEvent(display, window, property_change, storage)
+    xlib.XSelectInput(display, window, 0)
+    return ctypes.cast(storage, ctypes.POINTER(_PropertyEvent)).contents.time
+
+
+def x11_server_time(window):
+    """Current X server time, read through X window id `window`, or None outside X11."""
+    xlib = _xlib()
+    display = xlib.XOpenDisplay(None) if xlib else None
+    if not display:
+        return None
+    try:
+        return _server_time(xlib, display, window)
+    finally:
+        xlib.XCloseDisplay(display)
+
+
+def activate_window(widget):
+    """Activate a managed X11 window with the current server time.
+
+    Qt stamps _NET_ACTIVE_WINDOW with its last received event time. An IPC
+    request (`--action settings`, relaunch) arrives without input, so that time
+    predates the user's typing in another app and Mutter 42 refuses it. Return
+    False outside X11.
+    """
+    xlib = _xlib()
+    display = xlib.XOpenDisplay(None) if xlib else None
+    if not display:
+        return False
+    try:
+        window = int(widget.winId())
+        timestamp = _server_time(xlib, display, window)
+        storage = (ctypes.c_long * 24)()
+        event = ctypes.cast(storage, ctypes.POINTER(_ClientMessage)).contents
+        event.type, event.send_event, event.display = 33, 1, display
+        event.window = window
+        event.message_type = xlib.XInternAtom(display, b"_NET_ACTIVE_WINDOW", 0)
+        event.format = 32
+        event.data[0], event.data[1] = 1, timestamp  # Source: application.
+        xlib.XSendEvent(display, xlib.XDefaultRootWindow(display), 0,
+                       (1 << 19) | (1 << 20), storage)
+        return True
+    finally:
+        xlib.XCloseDisplay(display)
+
+
 def system_reduce_motion():
     if not shutil.which("gsettings"):
         return False

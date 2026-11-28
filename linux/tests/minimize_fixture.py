@@ -12,12 +12,13 @@ import tempfile
 import time
 
 from PySide6.QtCore import Qt
-from PySide6.QtNetwork import QLocalServer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from prismtranslate.app import Controller
 from prismtranslate.core import Settings
+from prismtranslate.desktop import x11_server_time
 
 app = QApplication([])
 app.setQuitOnLastWindowClosed(False)
@@ -55,17 +56,21 @@ def minimize(widget):
 
 def restored(widget):
     # Mutter 46 drops a minimize request sent before it has refocused the window.
+    # X delivers FocusIn after WM_STATE, so an active Qt window has also seen
+    # the restore. Minimizing earlier leaves Qt's cached state minimized.
     return (not iconic(widget) and not widget.isMinimized() and widget.isVisible() and
-            "_NET_WM_STATE_FOCUSED" in xprop(widget, "_NET_WM_STATE"))
+            widget.isActiveWindow() and "_NET_WM_STATE_FOCUSED" in xprop(widget, "_NET_WM_STATE"))
 
 
 until(lambda: b"window id" in subprocess.run(
     ["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], capture_output=True).stdout)
 with tempfile.TemporaryDirectory() as temporary:
     server = QLocalServer()
-    assert server.listen(str(Path(temporary) / "fixture.sock"))
+    endpoint = str(Path(temporary) / "fixture.sock")
+    assert server.listen(endpoint)
     controller = Controller(app, Settings(), server)
     window = controller.window
+    other = None
     try:
         # The ball is an entry point, so startup opens no settings window.
         assert controller.ball.isVisible() and not window.isVisible()
@@ -90,6 +95,27 @@ with tempfile.TemporaryDirectory() as temporary:
         assert iconic(window) and window.isMinimized()
         controller.show_settings()
         until(lambda: restored(window))
+        # `--action settings` and a relaunch arrive over IPC without input,
+        # while the user types in another app. GTK apps publish each key press
+        # as _NET_WM_USER_TIME; Mutter refuses activations stamped earlier.
+        other = subprocess.Popen(["xmessage", "-geometry", "600x400+600+300", "other application"])
+        identifier = subprocess.run(["xdotool", "search", "--sync", "--name", "xmessage"],
+                                    text=True, capture_output=True, check=True).stdout.split()[0]
+        for _ in range(3):
+            minimize(window)
+            QTest.qWait(300)
+            # Read the time through xmessage's window. Qt sees property changes
+            # on its own window and would refresh its stale timestamp.
+            subprocess.run(["xprop", "-id", identifier, "-f", "_NET_WM_USER_TIME", "32c", "-set",
+                            "_NET_WM_USER_TIME", str(x11_server_time(int(identifier)))], check=True)
+            QTest.qWait(300)
+            socket = QLocalSocket()
+            socket.connectToServer(endpoint)
+            assert socket.waitForConnected(1000)
+            socket.write(b"settings\n")
+            assert socket.waitForBytesWritten(1000)
+            until(lambda: restored(window))
+            socket.close()
         # Without a tray and ball, closing must still be refused.
         app.setProperty("has_tray", False)
         controller.settings.show_ball = False
@@ -98,8 +124,11 @@ with tempfile.TemporaryDirectory() as temporary:
         print(json.dumps({"wm": "Mutter --x11", "window_type": "NORMAL",
                           "allowed_minimize": True, "minimize": "passed",
                           "restore_show_settings": "passed", "capture_keeps_minimized": "passed",
+                          "ipc_restore_over_other_app": "3/3",
                           "close_guard_without_tray": "passed", "result": "passed"}))
     finally:
+        if other:
+            other.kill()
         controller.cleanup()
         for widget in app.topLevelWidgets():
             widget.hide()

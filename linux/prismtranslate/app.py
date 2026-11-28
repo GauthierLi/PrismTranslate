@@ -19,8 +19,8 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QSy
 
 from .core import LANGUAGES, MODES, Settings, UserError, config_path, list_models, translate
 from .capture import crop_screens
-from .desktop import (CaptureCancelled, X11Hotkey, X11PointerMonitor, capture_wayland,
-                      recognize, system_reduce_motion, x11_compositing_active)
+from .desktop import (CaptureCancelled, X11Hotkey, X11PointerMonitor, activate_window,
+                      capture_wayland, recognize, system_reduce_motion, x11_compositing_active)
 from .floating import FloatingBall
 from .language import detector, is_already
 from .pet import SKINS
@@ -258,6 +258,9 @@ class Controller(QObject):
         self.window.show()
         self.window.raise_()
         self.window.activateWindow()
+        # An IPC request carries no input event, so Qt's timestamp above can
+        # lose to the app the user is typing in. Repeat it with server time.
+        activate_window(self.window)
 
     def show_capture_help(self):
         QMessageBox.information(self.window, "截图权限",
