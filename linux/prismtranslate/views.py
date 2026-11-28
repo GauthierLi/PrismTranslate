@@ -443,6 +443,8 @@ class Subtitle(DraggableWindow):
         self.result.setAccessibleName("翻译或识别结果")
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
+        # The default coarse timer may fire 5% early, 0.4 s of 8 s.
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.expire)
         self.remaining = settings.seconds * 1000
         self.moved.connect(self.save_position)

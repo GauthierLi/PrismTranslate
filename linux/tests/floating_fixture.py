@@ -197,12 +197,13 @@ with tempfile.TemporaryDirectory() as temporary:
                 assert subtitle.isVisible(), "subtitle closed early"
 
         def leave(milliseconds):
-            # Leaving restarts the full auto-hide time, minus event loop slack.
+            # Leaving restarts the full auto-hide time. The precise timer
+            # never closes it early; timing starts before the pointer moves.
             began = time.monotonic()
             pointer(outside)
             until(lambda: not subtitle.isVisible(), milliseconds / 1000 + 2)
             elapsed = (time.monotonic() - began) * 1000
-            assert elapsed >= milliseconds - 150, elapsed
+            assert elapsed >= milliseconds, elapsed
             return round(elapsed)
 
         controller.settings.seconds = 2
