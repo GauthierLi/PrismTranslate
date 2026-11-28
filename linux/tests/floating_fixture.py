@@ -9,6 +9,8 @@ Regression for LIWE-16 on GNOME:
 - Hovering, holding a drag-select (also past the edge) and the context menu
   keep the subtitle longer than its auto-hide time. Leaving restarts the full
   time. Real xdotool input only: Qt sends Leave for the grab cases.
+- Leaving restarts the full time also when Qt loses Enter and Leave, as seen
+  on GNOME 42.9 when a new result grows under a still pointer.
 
 Run once with QT_SCALE_FACTOR=1 and once with QT_SCALE_FACTOR=2. xdotool takes
 device pixels; this fixture converts from Qt's logical coordinates.
@@ -22,7 +24,7 @@ import subprocess
 import tempfile
 import time
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -256,6 +258,19 @@ with tempfile.TemporaryDirectory() as temporary:
         pointer(subtitle.result.viewport().mapToGlobal(QPoint(10, 10)))
         stays(longer)
         keep["new_result_leave_hide_ms"] = leave(controller.settings.seconds * 1000)
+
+        class LoseCrossing(QObject):
+            def eventFilter(self, watched, event):
+                return watched is subtitle and event.type() in (QEvent.Type.Enter, QEvent.Type.Leave)
+
+        # Hover past one auto-hide cycle with Enter and Leave lost.
+        lose = LoseCrossing()
+        subtitle.installEventFilter(lose)
+        subtitle.show_result("third", "第三条结果")
+        pointer(subtitle.geometry().center())
+        stays(longer)
+        keep["lost_crossing_leave_hide_ms"] = leave(controller.settings.seconds * 1000)
+        subtitle.removeEventFilter(lose)
         print(json.dumps({"wm": "Mutter --x11", "scale": SCALE, "settings": "minimized",
                           "demands_attention": cases, "override_redirect": True,
                           "subtitle_pointer": selection, "subtitle_keep": keep,

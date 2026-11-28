@@ -543,7 +543,7 @@ class Controller(QObject):
                 widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             widget.show()
             widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, previous)
-            if widget is self.subtitle and not self.subtitle.pinned and not self.subtitle.underMouse():
+            if widget is self.subtitle and not self.subtitle.pinned:
                 self.subtitle.timer.start(self.subtitle.remaining)
         self.capture_restore.clear()
         if deferred:

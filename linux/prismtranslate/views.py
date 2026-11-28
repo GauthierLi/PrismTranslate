@@ -451,6 +451,8 @@ class Subtitle(DraggableWindow):
         self.holding = False
         # The context menu's area when it took a press; see dismiss_outside.
         self.menu_press = None
+        # The timer polls while the subtitle is kept; see watch.
+        self.watching = False
         for widget in (self.original, self.result):
             widget.viewport().installEventFilter(self)
         QApplication.instance().installEventFilter(self)
@@ -507,6 +509,7 @@ class Subtitle(DraggableWindow):
         self.move(bounded_position(self, [], default))
         self.pin.move(self.width() - 28, 0)
         self.remaining = self.settings.seconds * 1000
+        self.watching = False
         self.show()
         self.raise_()
         self.selectable = not error and not loading
@@ -518,8 +521,8 @@ class Subtitle(DraggableWindow):
         if self.selectable:
             self.activateWindow()
             self.result.setFocus()
-        if not loading and not self.pinned and not self.underMouse():
-            self.timer.start(self.remaining)
+        if not loading and not self.pinned:
+            self.watch() if self.keep() else self.restart()
 
     def toggle_pin(self):
         self.pinned = self.pin.isChecked()
@@ -527,8 +530,8 @@ class Subtitle(DraggableWindow):
         self.pin.setToolTip("已锁定：点按解锁" if self.pinned else "锁定字幕，保持显示")
         if self.pinned:
             self.timer.stop()
-        elif not self.underMouse():
-            self.timer.start(self.remaining)
+        else:
+            self.watch()
 
     def owns(self, widget):
         while widget is not None and widget is not self:
@@ -543,18 +546,29 @@ class Subtitle(DraggableWindow):
 
     def restart(self):
         # Leaving the subtitle restarts the full time, as on macOS.
+        self.watching = False
         self.remaining = self.settings.seconds * 1000
         self.timer.start(self.remaining)
 
+    def watch(self):
+        # Qt can lose Enter when the subtitle grows under a still pointer, and
+        # then sends no Leave. Poll the pointer so leaving still restarts.
+        self.watching = True
+        self.timer.start(250)
+
     def expire(self):
-        # A lost Leave must not close the subtitle under the pointer.
+        if self.pinned:
+            return
         if self.keep():
+            self.watch()
+        elif self.watching:
             self.restart()
         else:
             self.hide()
 
     def enterEvent(self, event):
-        self.timer.stop()
+        if not self.pinned:
+            self.watch()
         self.pin.setVisible(self.selectable)
         super().enterEvent(event)
 
@@ -595,7 +609,8 @@ class Subtitle(DraggableWindow):
             if kind == QEvent.Type.MouseButtonPress and self.owns(watched):
                 if watched.window() is self:
                     self.holding = event.button() == Qt.MouseButton.LeftButton
-                    self.timer.stop()
+                    if not self.pinned:
+                        self.watch()
                 else:
                     self.menu_press = watched.window().geometry()
             elif kind == QEvent.Type.MouseButtonRelease and self.holding and watched.window() is self:
