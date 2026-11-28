@@ -1,7 +1,7 @@
 """Qt windows: configuration, floating subtitle, launcher and region selection."""
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextBlockFormat, QTextCursor
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
@@ -443,10 +443,14 @@ class Subtitle(DraggableWindow):
         self.result.setAccessibleName("翻译或识别结果")
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.hide)
+        self.timer.timeout.connect(self.expire)
         self.remaining = settings.seconds * 1000
         self.moved.connect(self.save_position)
         self.selectable = True
+        # A left press inside the subtitle until its release (selecting text).
+        self.holding = False
+        # The context menu's area when it took a press; see dismiss_outside.
+        self.menu_press = None
         for widget in (self.original, self.result):
             widget.viewport().installEventFilter(self)
         QApplication.instance().installEventFilter(self)
@@ -458,6 +462,8 @@ class Subtitle(DraggableWindow):
     def hideEvent(self, event):
         self.visibility_changed.emit(False)
         self.timer.stop()
+        self.holding = False
+        self.menu_press = None
         super().hideEvent(event)
 
     def show_result(self, original, result, error=False, loading=False):
@@ -524,17 +530,39 @@ class Subtitle(DraggableWindow):
         elif not self.underMouse():
             self.timer.start(self.remaining)
 
+    def owns(self, widget):
+        while widget is not None and widget is not self:
+            widget = widget.parentWidget()
+        return widget is self
+
+    def keep(self):
+        # Qt sends Leave while a drag-select crosses the edge and when the
+        # context menu grabs the pointer, so check the pointer itself.
+        return (self.pinned or self.holding or self.owns(QApplication.activePopupWidget()) or
+                self.geometry().contains(QCursor.pos()))
+
+    def restart(self):
+        # Leaving the subtitle restarts the full time, as on macOS.
+        self.remaining = self.settings.seconds * 1000
+        self.timer.start(self.remaining)
+
+    def expire(self):
+        # A lost Leave must not close the subtitle under the pointer.
+        if self.keep():
+            self.restart()
+        else:
+            self.hide()
+
     def enterEvent(self, event):
-        if self.timer.isActive():
-            self.remaining = max(1, self.timer.remainingTime())
         self.timer.stop()
         self.pin.setVisible(self.selectable)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         if not self.pinned:
-            self.timer.start(self.remaining)
             self.pin.hide()
+        if not self.keep():
+            self.restart()
         super().leaveEvent(event)
 
     def copy_result(self):
@@ -552,11 +580,36 @@ class Subtitle(DraggableWindow):
         self.timer.stop()
 
     def dismiss_outside(self, point):
-        if self.isVisible() and not self.pinned and not self.geometry().contains(point):
+        # The X11 monitor may report a press on the context menu after Qt
+        # has closed the menu, so remember where the menu took that press.
+        menu, self.menu_press = self.menu_press, None
+        if menu is not None and menu.contains(point):
+            return
+        if (self.isVisible() and not self.pinned and not self.geometry().contains(point) and
+                not self.owns(QApplication.activePopupWidget())):
             self.hide()
 
     def eventFilter(self, watched, event):
-        if self.isVisible() and event.type() == QEvent.Type.MouseButtonPress:
+        kind = event.type()
+        if self.isVisible() and watched.isWidgetType():
+            if kind == QEvent.Type.MouseButtonPress and self.owns(watched):
+                if watched.window() is self:
+                    self.holding = event.button() == Qt.MouseButton.LeftButton
+                    self.timer.stop()
+                else:
+                    self.menu_press = watched.window().geometry()
+            elif kind == QEvent.Type.MouseButtonRelease and self.holding and watched.window() is self:
+                self.holding = False
+                if not self.keep():
+                    self.restart()
+            elif kind == QEvent.Type.Hide and watched.isWindow() and watched is not self and self.owns(watched):
+                # Qt may not send Enter again after its context menu closes.
+                if not self.pinned:
+                    self.restart()
+        # Presses on the subtitle and its menu are handled above; leave the
+        # menu's press for the X11 monitor's report.
+        if self.isVisible() and kind == QEvent.Type.MouseButtonPress and not (
+                watched.isWidgetType() and self.owns(watched)):
             self.dismiss_outside(event.globalPosition().toPoint())
         # Selection and Ctrl+C remain native; empty bubble space can be dragged.
         if watched in (self.result.viewport(), self.original.viewport()) and not self.pinned:

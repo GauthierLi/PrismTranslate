@@ -6,6 +6,9 @@ Regression for LIWE-16 on GNOME:
   subtitle must never get that state, also while settings is minimized.
 - Under Qt scaling, a click or drag-select inside the subtitle must keep it
   shown, Ctrl+C must copy, and an outside click must still close it.
+- Hovering, holding a drag-select (also past the edge) and the context menu
+  keep the subtitle longer than its auto-hide time. Leaving restarts the full
+  time. Real xdotool input only: Qt sends Leave for the grab cases.
 
 Run once with QT_SCALE_FACTOR=1 and once with QT_SCALE_FACTOR=2. xdotool takes
 device pixels; this fixture converts from Qt's logical coordinates.
@@ -184,9 +187,79 @@ with tempfile.TemporaryDirectory() as temporary:
                 assert selected, name
             if name == "copy":
                 assert QApplication.clipboard().text() == selected
+
+        def stays(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                QTest.qWait(50)
+                assert subtitle.isVisible(), "subtitle closed early"
+
+        def leave(milliseconds):
+            # Leaving restarts the full auto-hide time, minus event loop slack.
+            began = time.monotonic()
+            pointer(outside)
+            until(lambda: not subtitle.isVisible(), milliseconds / 1000 + 2)
+            elapsed = (time.monotonic() - began) * 1000
+            assert elapsed >= milliseconds - 150, elapsed
+            return round(elapsed)
+
+        controller.settings.seconds = 2
+        longer = controller.settings.seconds + 1.5
+        outside = QPoint(20, 20)
+        keep = {}
+        focus_other()
+        QApplication.clipboard().clear()
+        subtitle.show_result("Hello world, this is a long original sentence",
+                             "你好世界，这是一段比较长的译文用于测试选择")
+        viewport = subtitle.result.viewport()
+        start = viewport.mapToGlobal(viewport.rect().topLeft()) + QPoint(20, 12)
+        pointer(start + QPoint(40, 0))
+        stays(longer)
+        keep["hover"] = "passed"
+        pointer(start)
+        xdotool("mousedown", "1")
+        for offset in range(10, 200, 30):
+            pointer(start + QPoint(offset, 0))
+        stays(longer)
+        # Past the right edge while still holding, then back inside.
+        pointer(QPoint(subtitle.geometry().right() + 60, start.y()))
+        stays(longer)
+        pointer(start + QPoint(190, 0))
+        xdotool("mouseup", "1")
+        stays(longer)
+        selected = subtitle.result.textCursor().selectedText()
+        assert selected
+        xdotool("key", "ctrl+c")
+        assert QApplication.clipboard().text() == selected
+        keep["press_drag_release"] = "passed"
+        QApplication.clipboard().clear()
+        pointer(start + QPoint(60, 0))
+        xdotool("click", "3")
+        until(lambda: subtitle.owns(QApplication.activePopupWidget()))
+        stays(longer)
+        menu = QApplication.activePopupWidget()
+        copy = next(action for action in menu.actions() if action.objectName() == "edit-copy")
+        pointer(menu.mapToGlobal(menu.actionGeometry(copy).center()))
+        xdotool("click", "1")
+        until(lambda: QApplication.activePopupWidget() is None)
+        assert QApplication.clipboard().text() == selected and subtitle.isVisible()
+        keep["context_menu_copy"] = "passed"
+        pointer(start + QPoint(40, 0))
+        stays(1)
+        keep["leave_hide_ms"] = leave(controller.settings.seconds * 1000)
+        # A new result replaces the text while hovered and keeps the rules.
+        subtitle.show_result("first", "第一条结果")
+        pointer(subtitle.result.viewport().mapToGlobal(QPoint(10, 10)))
+        stays(1)
+        subtitle.show_result("second", "第二条结果")
+        assert subtitle.result.toPlainText() == "第二条结果"
+        pointer(subtitle.result.viewport().mapToGlobal(QPoint(10, 10)))
+        stays(longer)
+        keep["new_result_leave_hide_ms"] = leave(controller.settings.seconds * 1000)
         print(json.dumps({"wm": "Mutter --x11", "scale": SCALE, "settings": "minimized",
                           "demands_attention": cases, "override_redirect": True,
-                          "subtitle_pointer": selection, "result": "passed"}, ensure_ascii=False))
+                          "subtitle_pointer": selection, "subtitle_keep": keep,
+                          "result": "passed"}, ensure_ascii=False))
     finally:
         for process in (spies or []) + ([other] if other else []):
             process.kill()
