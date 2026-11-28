@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from .pet import head
 from .desktop import show_on_all_workspaces
-from .views import DraggableWindow, bounded_position
+from .views import DraggableWindow, bounded_position, floating_flags
 
 
 def ring_action(point, center, press, previous=None, busy=False):
@@ -27,11 +27,9 @@ def ring_action(point, center, press, previous=None, busy=False):
 
 class QuickRing(QWidget):
     def __init__(self, ball):
-        # Keep these as top-level tools, transient to the focused ball. An
-        # unowned Tool maps against the client leader on X11; Mutter marks it
-        # demands-attention, which makes Ubuntu Dock reveal the app icon.
-        super().__init__(ball, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
+        # Top-level windows owned by the ball. Wayland keeps them transient to
+        # the ball; X11 maps them override-redirect like the ball itself.
+        super().__init__(ball, floating_flags())
         self.ball = ball
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -41,8 +39,7 @@ class QuickRing(QWidget):
         self.selected = None
         self.selected_at = 0
         self.press = QPoint()
-        self.bubble = QLabel(ball, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                             Qt.WindowType.WindowStaysOnTopHint)
+        self.bubble = QLabel(ball, floating_flags())
         self.bubble.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.bubble.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.bubble.setStyleSheet("QLabel {background: rgba(24,28,36,240); color: white;"
@@ -291,6 +288,9 @@ class FloatingBall(DraggableWindow):
         self.interaction = time.monotonic()
         if event.button() == Qt.MouseButton.LeftButton:
             self.cancel_gesture()
+            # Override-redirect windows get no click-to-focus from the WM;
+            # take focus explicitly so Esc reaches the hold gesture.
+            self.activateWindow()
             self.press_point = event.globalPosition().toPoint()
             self.press_origin = self.pos()
             self.press_time = time.monotonic()

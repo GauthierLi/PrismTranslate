@@ -81,6 +81,18 @@ def pin_icon(pinned):
     return QIcon(image)
 
 
+def floating_flags():
+    """Frameless always-on-top flags shared by the ball, its ring and subtitles."""
+    flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+             Qt.WindowType.WindowStaysOnTopHint)
+    # Mutter marks a managed window demands-attention when it maps beside
+    # another app's focus window; Ubuntu Dock then reveals for 3 seconds.
+    # Override-redirect keeps these X11 windows out of window management.
+    if QApplication.platformName() == "xcb":
+        flags |= Qt.WindowType.X11BypassWindowManagerHint
+    return flags
+
+
 def bounded_position(widget, saved, default):
     point = QPoint(*saved) if saved else default
     screen = QApplication.screenAt(point) or QApplication.primaryScreen()
@@ -344,8 +356,9 @@ class SettingsWindow(QDialog):
         self.settings.seconds = self.seconds.value()
         self.settings.ocr_languages = self.ocr_languages.text().strip()
 
-    def set_busy(self, busy):
-        for widget in (self.clipboard_button, self.ocr_button, self.capture_button, self.test_button):
+    def set_ocr_busy(self, busy):
+        # Translations run in parallel; only screen OCR is exclusive.
+        for widget in (self.ocr_button, self.capture_button):
             widget.setEnabled(not busy)
 
     def closeEvent(self, event):
@@ -361,8 +374,7 @@ class DraggableWindow(QWidget):
     moved = Signal()
 
     def __init__(self):
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
+        super().__init__(None, floating_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.drag_start = None
         self.dragged = False

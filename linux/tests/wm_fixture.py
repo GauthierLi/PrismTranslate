@@ -79,8 +79,10 @@ try:
     until(lambda: screen.availableGeometry().top() == geometry.top() + 27)
     floating = Subtitle(Settings())
     floating.show_result("", "All-workspace subtitle")
-    until(lambda: "4294967295" in subprocess.check_output(
-        ["xprop", "-id", str(int(floating.winId())), "_NET_WM_DESKTOP"], text=True))
+    # Override-redirect windows have no workspace, so every workspace shows
+    # them; the WM must not manage (and therefore never flag) the subtitle.
+    until(lambda: "Override Redirect State: yes" in subprocess.check_output(
+        ["xwininfo", "-id", str(int(floating.winId()))], text=True))
     floating.hide()
     image = QPixmap(geometry.size())
     image.fill(QColor("white"))
@@ -122,7 +124,7 @@ try:
     print(json.dumps({"wm": "Openbox/EWMH", "top_panel": 27,
                       "ordinary_geometry": [constrained.x(), constrained.y(), constrained.width(), constrained.height()],
                       "fullscreen_geometry": [selector.x(), selector.y(), selector.width(), selector.height()],
-                      "pixel_comparisons": 6, "all_workspace_desktop": "0xffffffff", "result": "passed"}))
+                      "pixel_comparisons": 6, "subtitle_override_redirect": True, "result": "passed"}))
     verification = Path("/verification")
     if verification.is_dir():
         selector.grab().save(str(verification / "top-panel-fullscreen.png"))

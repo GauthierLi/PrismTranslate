@@ -67,6 +67,9 @@ with tempfile.TemporaryDirectory() as temporary:
     controller = Controller(app, Settings(), server)
     window = controller.window
     try:
+        # The ball is an entry point, so startup opens no settings window.
+        assert controller.ball.isVisible() and not window.isVisible()
+        controller.show_settings()
         until(lambda: "_NET_WM_ALLOWED_ACTIONS(ATOM)" in xprop(window, "_NET_WM_ALLOWED_ACTIONS"))
         properties = xprop(window, "_NET_WM_WINDOW_TYPE", "WM_TRANSIENT_FOR", "_NET_WM_ALLOWED_ACTIONS")
         assert "_NET_WM_WINDOW_TYPE_DIALOG" not in properties, properties

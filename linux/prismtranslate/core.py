@@ -105,6 +105,19 @@ class Settings:
             )):
                 raise ValueError("invalid window position")
 
+    @property
+    def is_configured(self):
+        """The same minimum as AppSettings.isConfigured; no network check."""
+        profile = self.profiles[self.provider]
+        if not profile["model"].strip():
+            return False
+        return self.provider == "ollama" or bool(profile["api_key"].strip() and profile["base_url"].strip())
+
+    @property
+    def configuration_hint(self):
+        return ("请先启动 Ollama，并在设置中选择一个已安装的模型。" if self.provider == "ollama"
+                else "请先在设置中填写 API Key、接口地址和模型。")
+
     def save(self, path=None):
         self.validate()
         path = path or config_path()

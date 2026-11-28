@@ -5,12 +5,14 @@ import ctypes
 import ctypes.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from urllib.parse import unquote, urlsplit
 import uuid
 
 from PySide6.QtCore import QObject, QPoint, QSocketNotifier, Signal
+from PySide6.QtGui import QCursor
 
 from .core import UserError
 
@@ -21,9 +23,12 @@ class CaptureCancelled(UserError):
 
 def show_on_all_workspaces(widget):
     """Request EWMH all-desktop placement for our own X11 floating window."""
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
+    # Override-redirect windows have no workspace; the WM ignores their hints.
     if (QApplication.platformName() != "xcb" or
+            widget.windowFlags() & Qt.WindowType.X11BypassWindowManagerHint or
             os.environ.get("XDG_SESSION_TYPE") == "wayland"):
         return
     library = ctypes.util.find_library("X11")
@@ -77,6 +82,12 @@ def system_reduce_motion():
         return False
 
 
+def join_lines(text):
+    """OCRService.joinLines: trim lines, drop blanks, one space between lines."""
+    lines = (line.strip() for line in text.splitlines())
+    return re.sub(r"[ \t]+", " ", " ".join(line for line in lines if line))
+
+
 def recognize(path, languages):
     if not shutil.which("tesseract"):
         raise UserError("未安装 Tesseract。请安装 tesseract-ocr 和所需语言包。")
@@ -93,9 +104,10 @@ def recognize(path, languages):
                                 errors="replace", timeout=60)
         if result.returncode:
             raise UserError("OCR 识别失败，请检查图片和 Tesseract 语言包。")
-        if not result.stdout.strip():
+        text = join_lines(result.stdout)
+        if not text:
             raise UserError("选区没有识别到文字，请选择清晰的文字区域。")
-        return result.stdout.strip()
+        return text
     except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as exc:
         raise UserError("OCR 无法完成，请检查 Tesseract 安装或缩小图片。") from exc
 
@@ -286,10 +298,6 @@ class X11PointerMonitor(QObject):
         self.xlib.XOpenDisplay.restype = ctypes.c_void_p
         self.xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         self.xlib.XDefaultRootWindow.restype = ctypes.c_ulong
-        self.xlib.XQueryPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
-                                          ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-                                          *([ctypes.POINTER(ctypes.c_int)] * 4), ctypes.POINTER(ctypes.c_uint)]
-        self.xlib.XQueryPointer.restype = ctypes.c_int
         self.xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
         self.xlib.XConnectionNumber.argtypes = [ctypes.c_void_p]
         self.xlib.XConnectionNumber.restype = ctypes.c_int
@@ -346,13 +354,9 @@ class X11PointerMonitor(QObject):
                 self.query_position()
 
     def query_position(self):
-        root, child = ctypes.c_ulong(), ctypes.c_ulong()
-        rx, ry, wx, wy = (ctypes.c_int() for _ in range(4))
-        mask = ctypes.c_uint()
-        if self.xlib.XQueryPointer(self.display, self.root, ctypes.byref(root), ctypes.byref(child),
-                                  ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
-                                  ctypes.byref(mask)):
-            self.clicked.emit(QPoint(rx.value, ry.value))
+        # XQueryPointer reports device pixels; subtitle geometry is logical
+        # under Qt scaling. Qt's cursor query maps through the screen's DPR.
+        self.clicked.emit(QCursor.pos())
 
     def close(self):
         self.notifier.setEnabled(False)

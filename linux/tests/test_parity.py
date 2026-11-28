@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QMouseEvent, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtTest import QTest
@@ -20,7 +20,7 @@ from shiboken6 import isValid
 from prismtranslate.app import Controller, ipc_path
 from prismtranslate.capture import crop_screens
 from prismtranslate.core import Settings, UserError
-from prismtranslate.desktop import X11PointerMonitor
+from prismtranslate.desktop import X11PointerMonitor, join_lines
 from prismtranslate.floating import FloatingBall, ring_action
 from prismtranslate.language import is_already
 from prismtranslate.pet import SKINS
@@ -127,8 +127,71 @@ class ParityTests(unittest.TestCase):
         settings = Settings(target="en")
         text = "This is a complete English sentence about scientific research."
         with patch("prismtranslate.app.translate") as request:
-            self.assertEqual(Controller.ocr_pipeline(text, settings, True), ("", text))
+            self.assertEqual(Controller.recognized(text, settings.target, True), (text, False))
             request.assert_not_called()
+
+    def test_ocr_lines_join_with_single_spaces(self):
+        self.assertEqual(join_lines("  Hello\n\n world \t again\r\n\n第二行  \n"),
+                         "Hello world again 第二行")
+        self.assertEqual(join_lines("\n \n"), "")
+
+    def test_service_configuration_matches_mac_minimum(self):
+        settings = Settings()
+        self.assertFalse(settings.is_configured)
+        self.assertEqual(settings.configuration_hint, "请先在设置中填写 API Key、接口地址和模型。")
+        settings.profiles["openai"]["api_key"] = "key"
+        self.assertTrue(settings.is_configured)
+        settings.profiles["openai"]["base_url"] = " "
+        self.assertFalse(settings.is_configured)
+        settings.provider = "ollama"
+        self.assertFalse(settings.is_configured)
+        settings.profiles["ollama"]["model"] = "qwen2.5"
+        self.assertTrue(settings.is_configured)
+        self.assertEqual(settings.configuration_hint, "请先启动 Ollama，并在设置中选择一个已安装的模型。")
+
+    def test_ball_menu_order_and_startup_without_settings_window(self):
+        def menu(actions):
+            return ["-" if action.isSeparator() else
+                    [action.text(), menu(action.menu().actions())] if action.menu() else action.text()
+                    for action in actions]
+
+        for tray, ball in ((True, True), (False, True), (True, False), (False, False)):
+            with tempfile.TemporaryDirectory() as temporary, \
+                    patch("prismtranslate.app.QSystemTrayIcon.isSystemTrayAvailable", return_value=tray):
+                server = QLocalServer()
+                self.assertTrue(server.listen(str(Path(temporary) / "menu.sock")))
+                controller = Controller(APP, Settings(show_ball=ball), server)
+                try:
+                    # Settings opens only when no tray or ball can reach it.
+                    self.assertEqual(controller.window.isVisible(), not tray and not ball)
+                    if (tray, ball) != (True, True):
+                        continue
+                    controller.ball_menu.aboutToShow.emit()
+                    hotkey = "\tCtrl+Shift+T" if controller.hotkey else ""
+                    # AppDelegate.swift:206-255: same items and order.
+                    self.assertEqual(menu(controller.ball_menu.actions()), [
+                        "翻译剪贴板内容" + hotkey, "截图识别 (OCR)", "截图识别并翻译 (OCR翻译)",
+                        ["快捷键功能 (Ctrl+Shift+T)", ["翻译", "OCR 识别", "OCR翻译"]], "-",
+                        "自动监听粘贴板", "-",
+                        ["宠物皮肤", list(SKINS.values())],
+                        "隐藏悬浮球", "-", "长按悬浮球可快速选择"])
+                    self.assertFalse(controller.ball_menu.actions()[-1].isEnabled())
+                finally:
+                    controller.cleanup()
+                    for widget in (controller.window, controller.ball, controller.subtitle,
+                                   controller.menu, controller.ball_menu):
+                        widget.deleteLater()
+                    server.close()
+
+    def test_pointer_monitor_reports_logical_coordinates(self):
+        # XQueryPointer is in device pixels; subtitle geometry is logical.
+        with patch("prismtranslate.desktop.QCursor.pos", return_value=QPoint(150, 100)):
+            presses = []
+            monitor = X11PointerMonitor.__new__(X11PointerMonitor)
+            QObject.__init__(monitor)
+            monitor.clicked.connect(presses.append)
+            monitor.query_position()
+        self.assertEqual(presses, [QPoint(150, 100)])
 
     def test_product_settings_profiles_skin_mode_and_key_reveal(self):
         settings = Settings(ball_skin="panda", mode="ocr-translate")

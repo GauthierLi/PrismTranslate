@@ -101,7 +101,10 @@ with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
         server = QLocalServer()
         endpoint = str(Path(temporary) / "fixture.sock")
         assert server.listen(endpoint)
-        controller = Controller(app, Settings(provider="openai", ball_skin="classic"), server)
+        settings = Settings(provider="openai", ball_skin="classic")
+        # OCR翻译 checks the service configuration before capture.
+        settings.profiles["openai"]["api_key"] = "fixture-key"
+        controller = Controller(app, settings, server)
         controller.window.hide()
         ball = controller.ball
         ball.move(geometry.center() - QPoint(36, 39))
@@ -132,11 +135,12 @@ with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
                 print("ring:", action, "reverse:", reverse, flush=True)
                 page.raise_()
                 page.activateWindow()
+                until(page.isActiveWindow)
                 ball.show()
                 ball.raise_()
-                ball.activateWindow()
-                until(ball.isActiveWindow)
                 until(lambda: mapped_at(ball, geometry.center() - QPoint(36, 39)))
+                # The override-redirect ball takes X focus itself on press;
+                # SetInputFocus needs the press timestamp to beat the page's.
                 dock.show()
                 dock.raise_()
                 QTest.qWait(100)
@@ -145,6 +149,7 @@ with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
                 assert dirty.pixelColor(probe) == QColor("#ff0033"), "dock was not exposed"
                 center = ball.mapToGlobal(QPoint(36, 39))
                 pointer("mousemove", center.x(), center.y(), "mousedown", 1)
+                until(ball.isActiveWindow)
                 until(lambda: ball.ring.isVisible())
                 # QWidget visibility precedes Openbox's MapRequest/configure.
                 # Its transient (0,0) position must not become our test target.
@@ -195,7 +200,7 @@ with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
                     selector.grab().save(str(destination / ("ring-" + action + "-bottom.png")))
                     crops[-1][0].save(str(destination / ("ring-" + action + "-crop.png")))
                 controller.cancel_capture()
-                assert not controller.busy and ball.isVisible()
+                assert not controller.ocr_busy and ball.isVisible()
                 QTest.qWait(50)
 
         # The three existing entry points still freeze before showing the
@@ -239,13 +244,13 @@ with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
         assert controller.selectors[0].screenshot.isNull()
         QTest.keyClick(controller.selectors[0], Qt.Key.Key_Escape)
         QTest.qWait(700)
-        assert not controller.selectors and not controller.busy and ball.isVisible()
+        assert not controller.selectors and not controller.ocr_busy and ball.isVisible()
         # Busy gestures stay ignored at the common capture guard.
-        controller.busy = True
+        controller.set_ocr_busy(True)
         controller.quick_action("ocr")
         QTest.qWait(700)
         assert not controller.selectors
-        controller.busy = False
+        controller.set_ocr_busy(False)
         # The same ring request on a desktop without a compositor must use the
         # original path instead of freezing a black transparent window.
         compositor = processes.pop()

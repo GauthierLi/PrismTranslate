@@ -52,6 +52,14 @@ PYTHONPATH=/usr/lib/prismtranslate xvfb-run -a -s "-screen 0 1280x900x24" \
 PYTHONPATH=/usr/lib/prismtranslate xvfb-run -a -s "-screen 0 1280x900x24" \
     dbus-run-session -- bash /repo/linux/tests/with_mutter.sh \
     "$PRISM_RUNTIME/bin/python" /repo/linux/tests/minimize_fixture.py
+# Mutter flags managed windows that map beside another app's focus window and
+# Ubuntu Dock then reveals. Check floating windows and subtitle pointer input
+# at Qt scale 1 and 2.
+for scale in 1 2; do
+    QT_SCALE_FACTOR=$scale PYTHONPATH=/usr/lib/prismtranslate xvfb-run -a -s "-screen 0 1280x900x24" \
+        dbus-run-session -- bash /repo/linux/tests/with_mutter.sh \
+        "$PRISM_RUNTIME/bin/python" /repo/linux/tests/floating_fixture.py
+done
 # Verify the tar launcher can run with the same bundled dependencies.
 mkdir -p /tmp/prism-tar
 tar -xzf /repo/build-linux/prismtranslate-0.2.0-linux-amd64.tar.gz -C /tmp/prism-tar

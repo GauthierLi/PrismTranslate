@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import uuid
 
 from PySide6.QtCore import QObject, QPoint, QLockFile, QRunnable, QThreadPool, Qt, QTimer, Signal, Slot
@@ -21,7 +22,7 @@ from .capture import crop_screens
 from .desktop import (CaptureCancelled, X11Hotkey, X11PointerMonitor, capture_wayland,
                       recognize, system_reduce_motion, x11_compositing_active)
 from .floating import FloatingBall
-from .language import is_already
+from .language import detector, is_already
 from .pet import SKINS
 from .views import RegionSelector, SettingsWindow, Subtitle, apply_theme
 
@@ -53,9 +54,13 @@ class Controller(QObject):
         self.wayland = (os.environ.get("XDG_SESSION_TYPE") == "wayland" or
                         app.platformName().startswith("wayland"))
         self.pool = QThreadPool(self)
-        self.pool.setMaxThreadCount(2)
+        # Translations run in parallel; screen OCR is exclusive (ocr_busy).
+        self.pool.setMaxThreadCount(4)
         self.jobs = {}
-        self.busy = False
+        self.ocr_busy = False
+        # The latest request owns the subtitle; older results are dropped.
+        self.presented = 0
+        self.deferred = None
         self.quitting = False
         self.selectors = []
         self.selection_active = False
@@ -89,6 +94,24 @@ class Controller(QObject):
         self.menu.addAction("截图权限…", self.show_capture_help)
         self.menu.addAction("退出棱镜翻译 · Ctrl+Q", self.quit)
         self.menu.aboutToShow.connect(self.sync_menu)
+        # Ball menu: the same items and order as AppDelegate.buildBallMenu.
+        self.ball_menu = QMenu()
+        self.ball_tasks = [self.ball_menu.addAction(title, callback) for title, callback in (
+            ("翻译剪贴板内容", self.translate_clipboard),
+            ("截图识别 (OCR)", lambda: self.capture(False)),
+            ("截图识别并翻译 (OCR翻译)", lambda: self.capture(True)))]
+        self.ball_titles = [action.text() for action in self.ball_tasks]
+        self.add_choices("快捷键功能 (Ctrl+Shift+T)", MODES, lambda: self.settings.mode,
+                         self.change_mode, self.ball_menu)
+        self.ball_menu.addSeparator()
+        self.ball_watch_action = self.ball_menu.addAction("自动监听粘贴板", self.toggle_watch)
+        self.ball_watch_action.setCheckable(True)
+        self.ball_menu.addSeparator()
+        self.add_choices("宠物皮肤", SKINS, lambda: self.settings.ball_skin, self.change_skin, self.ball_menu)
+        self.ball_menu.addAction("隐藏悬浮球", self.toggle_ball)
+        self.ball_menu.addSeparator()
+        self.ball_menu.addAction("长按悬浮球可快速选择").setEnabled(False)
+        self.ball_menu.aboutToShow.connect(self.sync_menu)
         self.open_shortcut = QShortcut(QKeySequence("Ctrl+O"), self.window)
         self.open_shortcut.activated.connect(self.open_image)
         self.quit_shortcut = QShortcut(QKeySequence("Ctrl+Q"), self.window)
@@ -101,7 +124,7 @@ class Controller(QObject):
         app.setProperty("has_tray", has_tray)
         if has_tray:
             self.tray.show()
-        self.ball.menu_requested.connect(self.menu.popup)
+        self.ball.menu_requested.connect(self.ball_menu.popup)
         self.ball.quick_action.connect(self.quick_action)
         self.window.save_requested.connect(self.save)
         self.window.translate_requested.connect(self.translate_text)
@@ -117,11 +140,6 @@ class Controller(QObject):
         self.ball.moved.connect(self.save_positions)
         self.subtitle.moved.connect(self.save_positions)
         QApplication.clipboard().dataChanged.connect(self.clipboard_changed)
-        self.last_clipboard = QApplication.clipboard().text()
-        self.clipboard_timer = QTimer(self)
-        self.clipboard_timer.setSingleShot(True)
-        self.clipboard_timer.setInterval(450)
-        self.clipboard_timer.timeout.connect(self.auto_translate)
         self.hotkey = None
         self.pointer_monitor = None
         if sys.platform == "linux" and app.platformName() == "xcb" and not self.wayland:
@@ -143,7 +161,12 @@ class Controller(QObject):
             self.ball.show()
         self.server.newConnection.connect(self.accept_connection)
         self.app.aboutToQuit.connect(self.cleanup)
-        self.window.show()
+        # Like macOS, start in the tray/ball. Without either, settings is the
+        # only way back into the app.
+        if not has_tray and not settings.show_ball:
+            self.window.show()
+        # Load language profiles now; clipboard checks run on the UI thread.
+        threading.Thread(target=detector, daemon=True).start()
         if settings.provider == "ollama":
             self.refresh_models()
         self.app.applicationStateChanged.connect(self.application_state_changed)
@@ -174,8 +197,8 @@ class Controller(QObject):
         elif self.selection_active:
             self.cancel_capture()
 
-    def add_choices(self, title, choices, current, callback):
-        menu = self.menu.addMenu(title)
+    def add_choices(self, title, choices, current, callback, parent=None):
+        menu = (parent or self.menu).addMenu(title)
         group = QActionGroup(menu)
         group.setExclusive(True)
         for key, name in choices.items():
@@ -193,10 +216,13 @@ class Controller(QObject):
             for action in group.actions():
                 action.setChecked(action.data() == current())
         self.watch_action.setChecked(self.settings.watch_clipboard)
+        self.ball_watch_action.setChecked(self.settings.watch_clipboard)
         self.ball_action.setChecked(self.settings.show_ball)
         for action, mode, title in zip(self.menu.actions()[:3], MODES,
                                        ("翻译剪贴板", "截图识别 (OCR)", "截图识别并翻译")):
             action.setText(title + (" · Ctrl+Shift+T" if self.hotkey and mode == self.settings.mode else ""))
+        for action, mode, title in zip(self.ball_tasks, MODES, self.ball_titles):
+            action.setText(title + ("\tCtrl+Shift+T" if self.hotkey and mode == self.settings.mode else ""))
 
     def change_mode(self, mode):
         self.window.mode.setCurrentIndex(self.window.mode.findData(mode))
@@ -248,7 +274,7 @@ class Controller(QObject):
         if not self.capturing:
             self.ball.setVisible(self.settings.show_ball)
         self.ball.update()
-        if not self.busy:
+        if not self.ocr_busy:
             self.window.status.setText("正在保存…")
         self.save_timer.start()
 
@@ -263,18 +289,19 @@ class Controller(QObject):
         if not self.capturing:
             self.ball.setVisible(self.settings.show_ball)
         self.ball.update()
-        if not self.busy:
+        if not self.ocr_busy:
             self.window.status.setText("设置已保存")
         return True
 
-    def set_busy(self, busy, status="就绪"):
-        self.busy = busy
-        self.window.set_busy(busy)
+    def set_ocr_busy(self, busy, status=None):
+        self.ocr_busy = busy
+        self.window.set_ocr_busy(busy)
         self.ball.busy = busy
         self.ball.update()
-        for action in self.menu.actions()[:4]:
+        for action in self.menu.actions()[1:4] + self.ball_tasks[1:]:
             action.setEnabled(not busy)
-        self.window.status.setText(status)
+        if status:
+            self.window.status.setText(status)
 
     def start_job(self, function, callback):
         job = Job(function)
@@ -290,58 +317,80 @@ class Controller(QObject):
         if self.quitting and not self.jobs:
             self.app.quit()
 
+    def claim_subtitle(self):
+        self.presented += 1
+        return self.presented
+
+    def present(self, show):
+        # Results never cover a capture; the latest one appears afterwards.
+        if self.capturing:
+            self.deferred = show
+        else:
+            show()
+
     def show_error(self, error):
+        self.claim_subtitle()
         self.ball.set_mood("sad")
         self.window.status.setText(str(error))
-        self.subtitle.show_result("", str(error), error=True)
+        self.present(lambda: self.subtitle.show_result("", str(error), error=True))
+
+    def configuration_missing(self):
+        """AppDelegate.showConfigurationErrorIfNeeded."""
+        if self.settings.is_configured:
+            return False
+        self.show_error(UserError(self.settings.configuration_hint))
+        self.window.status.setText("需要配置")
+        self.show_settings()
+        return True
 
     def translate_clipboard(self):
         self.translate_text(QApplication.clipboard().text())
 
     def translate_text(self, text):
-        if self.busy or self.quitting:
+        if self.quitting:
             return
         if not text.strip():
             self.show_error(UserError("没有可翻译的文字，请先复制或输入文本。"))
             return
-        if not self.save():
+        if not self.save() or self.configuration_missing():
             return
         settings = deepcopy(self.settings)
-        self.set_busy(True, "正在翻译…")
-        self.subtitle.show_loading("翻译中…")
+        # Text already in the target language sends no request and shows no subtitle.
+        if is_already(text, settings.target):
+            self.claim_subtitle()
+            self.present(self.subtitle.hide)
+            self.ball.set_mood("idle")
+            self.window.status.setText("无需翻译")
+            return
+        self.start_translation(text, settings)
+
+    def start_translation(self, text, settings, finished=None):
+        token = self.claim_subtitle()
+        self.ball.set_mood("busy")
+        self.window.status.setText("翻译中…")
+        self.present(lambda: self.subtitle.show_loading("翻译中…"))
 
         def completed(result, error):
-            self.set_busy(False, "翻译完成" if not error else str(error))
-            self.ball.set_mood("sad" if error else "happy")
+            if finished:
+                finished()
+            if token != self.presented:
+                return
             if error:
                 self.show_error(error)
-            elif result is None:
-                self.subtitle.hide()
-                self.window.status.setText("无需翻译")
-                self.ball.set_mood("idle")
             else:
-                self.subtitle.show_result(text, result)
-                self.suppress_clipboard = result
+                self.ball.set_mood("happy")
+                self.window.status.setText("已翻译")
+                self.present(lambda: self.subtitle.show_result(text, result))
 
-        self.start_job(lambda: None if is_already(text, settings.target) else translate(text, settings), completed)
+        self.start_job(lambda: translate(text, settings), completed)
 
     def clipboard_changed(self):
-        text = QApplication.clipboard().text()
-        if text == self.last_clipboard:
-            return
-        self.last_clipboard = text
-        if text == getattr(self, "suppress_clipboard", None):
-            self.clipboard_timer.stop()
-            return
-        if self.settings.watch_clipboard and text.strip():
-            self.clipboard_timer.start()
-
-    def auto_translate(self):
-        if self.settings.watch_clipboard and not self.quitting:
-            if self.busy:
-                self.clipboard_timer.start()
-            else:
-                self.translate_text(self.last_clipboard)
+        clipboard = QApplication.clipboard()
+        # Every external copy translates, the same text included. Copies
+        # from our own subtitle (Ctrl+C or copy_result) are not new input.
+        if (self.settings.watch_clipboard and not self.quitting and
+                not clipboard.ownsClipboard() and clipboard.text().strip()):
+            self.translate_text(clipboard.text())
 
     def refresh_models(self):
         if not self.window.refresh.isEnabled() or self.quitting:
@@ -374,10 +423,13 @@ class Controller(QObject):
                                                      prepare_fullscreen=True))
 
     def capture(self, translate_result, *, prepare_fullscreen=False):
-        if self.busy or self.quitting or not self.save():
+        if self.ocr_busy or self.quitting or not self.save():
+            return
+        # Same order as runOCR: only OCR翻译 needs a translation service.
+        if translate_result and self.configuration_missing():
             return
         settings = deepcopy(self.settings)
-        self.set_busy(True, "请选择截图区域 · Esc 取消")
+        self.set_ocr_busy(True, "请选择截图区域 · Esc 取消")
         self.capturing = True
         # A minimized settings window is already off screen; re-showing it would un-minimize it.
         self.capture_restore = [widget for widget in (self.window, self.ball, self.subtitle)
@@ -394,8 +446,9 @@ class Controller(QObject):
         if self.quitting:
             return
         if self.wayland:
-            self.start_job(lambda: self.ocr_pipeline(capture_wayland(settings.ocr_languages),
-                                                    settings, translate_result), self.capture_completed)
+            self.start_job(lambda: self.recognized(capture_wayland(settings.ocr_languages),
+                                                  settings.target, translate_result),
+                           lambda result, error: self.capture_completed(result, error, settings, translate_result))
             return
         # Without a compositor transparent X11 windows render black, so keep
         # the existing capture path on those desktops.
@@ -476,8 +529,11 @@ class Controller(QObject):
     def restore_capture_windows(self):
         self.close_selectors()
         self.capturing = False
+        deferred, self.deferred = self.deferred, None
         for widget in self.capture_restore:
             if widget is self.ball and not self.settings.show_ball:
+                continue
+            if widget is self.subtitle and deferred:
                 continue
             previous = widget.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             if self.app.applicationState() != Qt.ApplicationState.ApplicationActive:
@@ -487,14 +543,16 @@ class Controller(QObject):
             if widget is self.subtitle and not self.subtitle.pinned and not self.subtitle.underMouse():
                 self.subtitle.timer.start(self.subtitle.remaining)
         self.capture_restore.clear()
+        if deferred:
+            deferred()
 
     def cancel_capture(self):
         self.restore_capture_windows()
-        self.set_busy(False, "已取消截图")
+        self.set_ocr_busy(False, "已取消截图")
 
     def region_selected(self, image, settings, translate_result):
         self.close_selectors()
-        self.set_busy(True, "正在识别文字…")
+        self.window.status.setText("正在识别文字…")
         temporary = tempfile.TemporaryDirectory(prefix="prismtranslate-")
         path = Path(temporary.name) / "capture.png"
         if not image.save(str(path), "PNG"):
@@ -504,42 +562,48 @@ class Controller(QObject):
 
         def operation():
             try:
-                return self.ocr_pipeline(recognize(path, settings.ocr_languages), settings, translate_result)
+                return self.recognized(recognize(path, settings.ocr_languages), settings.target,
+                                       translate_result)
             finally:
                 temporary.cleanup()
 
-        self.start_job(operation, self.capture_completed)
+        self.start_job(operation, lambda result, error: self.capture_completed(
+            result, error, settings, translate_result))
 
     @staticmethod
-    def ocr_pipeline(text, settings, translate_result):
-        if translate_result and not is_already(text, settings.target):
-            return text, translate(text, settings)
-        return "", text
+    def recognized(text, target, translate_result):
+        """Run the target-language check in the OCR job, off the UI thread."""
+        return text, translate_result and not is_already(text, target)
 
-    def capture_completed(self, result, error):
+    def capture_completed(self, result, error, settings=None, translate_result=False):
         self.restore_capture_windows()
-        self.set_busy(False, "已取消截图" if isinstance(error, CaptureCancelled) else
-                      ("识别完成" if not error else str(error)))
         if isinstance(error, CaptureCancelled):
+            self.set_ocr_busy(False, "已取消截图")
             self.ball.set_mood("idle")
             return
         if error:
+            self.set_ocr_busy(False)
             self.show_error(error)
-        else:
-            self.ball.set_mood("happy")
-            original, text = result
-            self.subtitle.show_result(original, text)
-            self.suppress_clipboard = text
+            return
+        text, needs_translation = result
+        if needs_translation:
+            # Like runOCR, OCR stays exclusive until its translation ends.
+            self.start_translation(text, settings, finished=lambda: self.set_ocr_busy(False))
+            return
+        self.set_ocr_busy(False, "无需翻译" if translate_result else "已识别")
+        self.claim_subtitle()
+        self.ball.set_mood("happy")
+        self.present(lambda: self.subtitle.show_result("", text))
 
     def open_image(self):
-        if self.busy or self.quitting:
+        if self.ocr_busy or self.quitting:
             return
         path, _ = QFileDialog.getOpenFileName(self.window, "选择要识别的图片", "",
                                               "图片 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp)")
         if path and self.save():
             languages = self.settings.ocr_languages
-            self.set_busy(True, "正在识别图片…")
-            self.start_job(lambda: self.ocr_pipeline(recognize(path, languages), self.settings, False),
+            self.set_ocr_busy(True, "正在识别图片…")
+            self.start_job(lambda: self.recognized(recognize(path, languages), "", False),
                            self.capture_completed)
 
     def action(self, action):
@@ -578,7 +642,6 @@ class Controller(QObject):
         self.ball.cancel_gesture()
         self.save_timer.stop()
         self.close_selectors()
-        self.clipboard_timer.stop()
         if self.jobs:
             self.window.status.setText("等待当前请求结束后退出…")
             self.window.setEnabled(False)
@@ -628,7 +691,7 @@ def ipc_path(runtime):
 
 def main():
     parser = argparse.ArgumentParser(description="棱镜翻译 Linux 桌面端")
-    parser.add_argument("--action", choices=("settings", "primary", "translate", "ocr", "ocr-translate"), default="settings")
+    parser.add_argument("--action", choices=("settings", "primary", "translate", "ocr", "ocr-translate"))
     parser.add_argument("--smoke-test", action="store_true", help="创建窗口后退出，不调用真实翻译服务")
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
@@ -666,7 +729,8 @@ def main():
         if not socket.waitForConnected(2000):
             print("已有实例正在启动或无响应，请稍后重试。", file=sys.stderr)
             return 1
-        socket.write((args.action + "\n").encode("ascii"))
+        # Launching again without an action brings settings forward.
+        socket.write(((args.action or "settings") + "\n").encode("ascii"))
         socket.waitForBytesWritten(2000)
         socket.disconnectFromServer()
         return 0
@@ -677,7 +741,7 @@ def main():
         print("无法创建本机操作入口：" + server.errorString(), file=sys.stderr)
         return 1
     controller = Controller(app, settings, server)
-    if args.action != "settings":
+    if args.action:
         QTimer.singleShot(0, lambda: controller.action(args.action))
     try:
         return app.exec()

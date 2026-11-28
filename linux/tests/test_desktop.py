@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QClipboard, QColor, QFont, QImage, QMouseEvent, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollArea
@@ -174,10 +174,24 @@ class ControllerTests(unittest.TestCase):
             self.assertTrue(server.listen(name))
             controller = Controller(APP, settings, server)
             try:
+                # The tray or ball is an entry point, so startup opens no settings.
+                self.assertFalse(controller.window.isVisible())
                 controller.translate_text("Hello world")
-                self.assertTrue(controller.busy)
-                until(lambda: not controller.busy)
+                self.assertEqual(controller.subtitle.result.toPlainText(), "翻译中…")
+                self.assertEqual(controller.window.status.text(), "翻译中…")
+                until(lambda: not controller.jobs)
                 self.assertEqual(controller.subtitle.result.toPlainText(), "你好世界")
+                self.assertEqual(controller.window.status.text(), "已翻译")
+                # Translations run in parallel and never disable OCR.
+                count = len(test_core.Handler.records)
+                controller.translate_text("Hello world")
+                controller.translate_text("Good morning")
+                self.assertEqual(len(controller.jobs), 2)
+                self.assertFalse(controller.ocr_busy)
+                self.assertTrue(controller.window.ocr_button.isEnabled())
+                until(lambda: not controller.jobs)
+                self.assertEqual(len(test_core.Handler.records), count + 2)
+                self.assertEqual(controller.subtitle.original.toPlainText(), "Good morning")
                 received = []
                 controller.action = received.append
                 socket = QLocalSocket()
@@ -197,35 +211,64 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(controller.wayland)
                 with patch("prismtranslate.app.capture_wayland", return_value="screen text") as portal:
                     controller.capture(False)
-                    until(lambda: not controller.busy)
+                    self.assertTrue(controller.ocr_busy)
+                    # OCR is exclusive: entries are disabled, translation is not.
+                    self.assertFalse(controller.window.ocr_button.isEnabled())
+                    self.assertFalse(controller.ball_tasks[1].isEnabled())
+                    self.assertFalse(controller.menu.actions()[2].isEnabled())
+                    self.assertTrue(controller.ball_tasks[0].isEnabled())
+                    self.assertTrue(controller.window.clipboard_button.isEnabled())
+                    controller.capture(True)
+                    until(lambda: not controller.ocr_busy)
                     portal.assert_called_once()
                     self.assertEqual(controller.subtitle.result.toPlainText(), "screen text")
+                    self.assertEqual(controller.window.status.text(), "已识别")
+                    self.assertTrue(controller.ball_tasks[1].isEnabled())
+                    # OCR翻译: recognition, then "翻译中…", then the translation.
+                    loading = []
+                    show_loading = controller.subtitle.show_loading
+                    with patch.object(controller.subtitle, "show_loading",
+                                      lambda text: (loading.append((text, controller.ocr_busy)),
+                                                    show_loading(text))):
+                        controller.capture(True)
+                        until(lambda: not controller.ocr_busy)
+                    # The local server may answer before a poll sees the loading state.
+                    self.assertEqual(loading, [("翻译中…", True)])
+                    self.assertEqual(controller.subtitle.original.toPlainText(), "screen text")
+                    self.assertEqual(controller.subtitle.result.toPlainText(), "你好世界")
+                    self.assertEqual(controller.window.status.text(), "已翻译")
                 selector = RegionSelector(APP.primaryScreen(), APP.primaryScreen().grabWindow(0))
                 controller.selectors = [selector]
                 controller.capture_restore = [controller.window]
                 controller.window.hide()
                 controller.selection_active = True
-                controller.busy = True
+                controller.set_ocr_busy(True)
                 controller.application_state_changed(Qt.ApplicationState.ApplicationInactive)
                 self.assertFalse(controller.selectors)
-                self.assertFalse(controller.busy)
+                self.assertFalse(controller.ocr_busy)
                 self.assertTrue(controller.window.isVisible())
                 controller.window.watch.setChecked(True)
                 controller.save()
                 count = len(test_core.Handler.records)
-                APP.clipboard().setText("Live clipboard translation")
-                until(lambda: len(test_core.Handler.records) > count and not controller.busy)
-                self.assertEqual(len(test_core.Handler.records), count + 1)
+                # Another application's copies: every change translates, the
+                # same text included, without a debounce.
+                with patch.object(QClipboard, "ownsClipboard", return_value=False):
+                    for _ in range(2):
+                        APP.clipboard().setText("Live clipboard translation")
+                        APP.processEvents()
+                    until(lambda: not controller.jobs)
+                self.assertEqual(len(test_core.Handler.records), count + 2)
                 controller.subtitle.copy_result()
                 QTest.qWait(600)
                 APP.processEvents()
-                self.assertEqual(len(test_core.Handler.records), count + 1,
+                self.assertEqual(len(test_core.Handler.records), count + 2,
                                  "copying a translation must not start a translation loop")
                 controller.window.watch.setChecked(False)
                 controller.save()
                 count = len(test_core.Handler.records)
                 controller.translate_text("这是一段完整的中文句子，用来验证同语言文本不会发起网络翻译请求。")
-                until(lambda: not controller.busy)
+                # The target-language check runs first: no loading subtitle.
+                self.assertFalse(controller.jobs)
                 self.assertEqual(len(test_core.Handler.records), count)
                 self.assertFalse(controller.subtitle.isVisible())
                 self.assertEqual(controller.window.status.text(), "无需翻译")
@@ -247,11 +290,27 @@ class ControllerTests(unittest.TestCase):
                 controller.restore_capture_windows()
                 self.assertFalse(controller.ball.isVisible())
                 self.assertFalse(controller.capturing)
+                # Unconfigured service: the macOS hint, before language checks
+                # and before capture; settings opens.
+                controller.window.hide()
+                controller.settings.profiles["openai"]["api_key"] = " "
+                controller.window.restore_profile()
+                count = len(test_core.Handler.records)
+                hint = "请先在设置中填写 API Key、接口地址和模型。"
+                for request in (lambda: controller.translate_text("这是一段完整的中文句子。"),
+                                lambda: controller.capture(True)):
+                    controller.window.hide()
+                    request()
+                    self.assertEqual(controller.subtitle.result.toPlainText(), hint)
+                    self.assertEqual(controller.window.status.text(), "需要配置")
+                    self.assertTrue(controller.window.isVisible())
+                    self.assertFalse(controller.ocr_busy or controller.jobs)
+                self.assertEqual(len(test_core.Handler.records), count)
             finally:
                 controller.settings.watch_clipboard = False
-                controller.clipboard_timer.stop()
                 controller.cleanup()
-                for widget in (controller.window, controller.ball, controller.subtitle, controller.menu):
+                for widget in (controller.window, controller.ball, controller.subtitle,
+                               controller.menu, controller.ball_menu):
                     widget.deleteLater()
                 controller.tray.hide()
                 controller.deleteLater()
